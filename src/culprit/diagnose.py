@@ -9,6 +9,8 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 
+from . import label
+
 LIMITS = {
     "spawner_per_s": 3.0,      # one long-lived process starting this many processes a second
     "spawns_per_s": 20.0,      # the whole machine
@@ -29,7 +31,8 @@ class Finding:
     evidence: str
 
     def line(self) -> str:
-        return f"[{self.level}] {self.what} Suspect: {self.suspect}. ({self.evidence})"
+        # The suspect and the evidence carry names read back from the history file.
+        return label.clean(f"[{self.level}] {self.what} Suspect: {self.suspect}. ({self.evidence})")
 
 
 def _spawners(sample: dict) -> dict[str, float]:
@@ -98,7 +101,7 @@ def diagnose(history: list[dict], limits: dict | None = None) -> list[Finding]:
                 out.append(Finding("watch", f"{name} is using {gb:g} GB more memory than at the last sample.", name,
                                    f"now {now['by_program']['memory_gb'][name]:g} GB"))
     if memory.get("pressure", 1) >= 2:
-        out.append(Finding("worse", "macOS reports memory pressure.", _top(now, "memory_gb", "GB"),
+        out.append(Finding("worse", f"{now.get('os', 'macOS')} reports memory pressure.", _top(now, "memory_gb", "GB"),
                            f"level {memory['pressure']}, swap {memory.get('swap_used_gb'):g} of {memory.get('swap_total_gb'):g} GB"))
 
     # Disk: the fall across the samples, and how long it lasts at that rate.

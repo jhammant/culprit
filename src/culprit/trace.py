@@ -17,7 +17,8 @@ from . import label, procs
 
 UNREAD = "(gone before it could be read)"
 ORPHAN = "(parent exited before it could be read)"
-SERVICE_MANAGER = 1  # launchd
+KERNEL = "(the kernel)"
+SERVICE_MANAGERS = {"launchd", "systemd", "init"}  # what pid 1 is when it starts scheduled jobs and adopts orphans
 
 
 @dataclass
@@ -62,6 +63,11 @@ def observe(seconds: float, list_pids=procs.pids, read_proc=read, clock=time.mon
     Returns the processes running at the start, every process seen (those included) and the time
     really watched. A new process is read at once, then again on each pass while it lives: a fork
     shows its parent's program until it execs its own.
+
+    A pid can be given to a second process between two passes. The sign is a parent that changed
+    to something other than an ancestor, and the record is then replaced, so the newcomer is not
+    charged to the first one's parent. A parent that changed to an ancestor is an adoption (the
+    parent exited), and the record keeps who really started it.
     """
     known = {pid: read_proc(pid) for pid in list_pids()}
     base = dict(known)
@@ -77,6 +83,9 @@ def observe(seconds: float, list_pids=procs.pids, read_proc=read, clock=time.mon
                 alive.discard(pid)
                 continue
             again = read_proc(pid)
+            if again.ppid != known[pid].ppid and not _adopted(known[pid], again.ppid, known):
+                known[pid] = again
+                continue
             if again.path:
                 known[pid].path = again.path
             if again.argv:
@@ -85,11 +94,45 @@ def observe(seconds: float, list_pids=procs.pids, read_proc=read, clock=time.mon
     return base, known, clock() - start
 
 
+def _adopted(proc: Proc, parent: int | None, known: dict[int, Proc]) -> bool:
+    """Whether `parent`, read later, is still the same process's parent, not a second process's.
+
+    When a parent exits, its children pass to pid 1 or to the nearest ancestor that asked for
+    orphans (a subreaper): always an ancestor. No parent at all means the process went mid-read.
+    Pid 1 counts even when the chain up to it has a gap, since everything descends from it.
+    """
+    if parent is None or parent == 1:
+        return True
+    seen: set[int] = set()
+    pid = proc.ppid
+    while pid is not None and pid in known and pid not in seen:
+        seen.add(pid)
+        pid = known[pid].ppid
+        if pid == parent:
+            return True
+    return False
+
+
 def attribute(base: dict[int, Proc], known: dict[int, Proc], seconds: float, home: str | None = None,
-              own_pid: int | None = None) -> Trace:
+              own_pid: int | None = None, kernel_parent: int | None = procs.KERNEL_PARENT) -> Trace:
     """Charge every process started during the watch to the long-lived ancestor that caused it."""
     own_pid = os.getpid() if own_pid is None else own_pid
-    new = [proc for pid, proc in known.items() if pid not in base]
+    # Linux lists the kernel's own threads as processes: children of `kernel_parent` with no command line.
+    kernel = lambda proc: kernel_parent is not None and proc.ppid == kernel_parent and not proc.argv
+    new = [proc for pid, proc in known.items() if pid not in base and not kernel(proc)]
+
+    def manager(pid: int, proc: Proc) -> str | None:
+        """What a service manager is called, or None when `proc` is not one. It is pid 1, unless
+        pid 1 is an ordinary program, as it is in a container. BusyBox's init runs as `busybox`
+        and is known by its first argument. On Linux pid 1 also starts each user a systemd of
+        their own, known by its program: any process may call itself `systemd --user`."""
+        if pid == 1:
+            names = ([label.program(proc.path)] if proc.path else []) + [os.path.basename(word) for word in (proc.argv or [])[:1]]
+            return next((name for name in names if name in SERVICE_MANAGERS), None if proc.path else "pid 1")
+        users_own = proc.ppid == 1 and label.program(proc.path) == "systemd" and "--user" in (proc.argv or [])
+        return "systemd" if users_own else None
+
+    managers = {pid: name for pid, name in ((pid, manager(pid, proc)) for pid, proc in base.items()) if name}
 
     def ancestor(proc: Proc) -> int | None:
         seen: set[int] = set()
@@ -121,17 +164,18 @@ def attribute(base: dict[int, Proc], known: dict[int, Proc], seconds: float, hom
     for proc in new:
         by_root[ancestor(proc)].append(proc)
     by_root.pop(own_pid, None)  # nothing culprit starts itself is ever anyone's fault
-    # The service manager starts every scheduled job, so "launchd" names nobody: what it started
-    # is grouped by the job instead, and a job that runs again and again adds up under one name.
+    # A service manager starts every scheduled job, so "launchd" or "systemd" names nobody: what it
+    # started is grouped by the job instead, and a job that runs again and again adds up under one name.
     groups: dict[tuple[str, int | None], list[Proc]] = collections.defaultdict(list)
     for root, children in by_root.items():
         for proc in children:
-            if root == SERVICE_MANAGER:
+            if root in managers:
                 top = job(proc)
-                who = (label.describe(top.path, top.argv, home) if top.path else UNREAD) + " (a job launchd starts)"
+                who = (label.describe(top.path, top.argv, home) if top.path else UNREAD) + f" (a job {managers[root]} starts)"
                 groups[who, None].append(proc)
             else:
-                who = ORPHAN if root is None else described(base[root])
+                started_by_kernel = root is not None and (root == kernel_parent or kernel(base[root]))
+                who = ORPHAN if root is None else KERNEL if started_by_kernel else described(base[root])
                 groups[who, root].append(proc)
     spawners = [Spawner(who=who, pid=pid, count=len(children),
                         programs=dict(collections.Counter(name(c) for c in children).most_common(4)))
@@ -147,6 +191,6 @@ def attribute(base: dict[int, Proc], known: dict[int, Proc], seconds: float, hom
 
 def trace(seconds: float = 30.0) -> Trace:
     """Watch for `seconds` and say who started what."""
-    procs.require_macos()
+    procs.require_supported()
     base, known, elapsed = observe(seconds)
     return attribute(base, known, elapsed)

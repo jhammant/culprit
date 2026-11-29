@@ -9,10 +9,12 @@ from __future__ import annotations
 import collections
 import json
 import os
+import tempfile
 import time
 from pathlib import Path
 
-from . import label, procs, system, trace as tracing
+from . import label, procs, system
+from . import trace as tracing
 
 KEEP_SAMPLES = 2000
 
@@ -47,7 +49,8 @@ def _usage(pids) -> dict[int, tuple[str, procs.Usage]]:
 def by_family(before: dict, after: dict, seconds: float, cores: int) -> dict[str, dict[str, float]]:
     """CPU (cores in use), memory (GB) and disk writes (MB a minute) by program, the largest of each.
 
-    Only processes this user may read are in it: run culprit with sudo to see system daemons too.
+    On macOS only processes this user may read are in it: run culprit with sudo to see system
+    daemons too. On Linux every process is, though disk writes are counted for the user's own only.
     """
     cpu, written, memory = collections.Counter(), collections.Counter(), collections.Counter()
     for pid, (name, used) in after.items():
@@ -65,7 +68,7 @@ def by_family(before: dict, after: dict, seconds: float, cores: int) -> dict[str
 
 def take(seconds: float = 30.0) -> dict:
     """Watch the machine for `seconds` and describe it."""
-    procs.require_macos()
+    procs.require_supported()
     ticks = system.cpu_ticks()
     before = _usage(procs.pids())
     base, known, elapsed = tracing.observe(seconds)
@@ -73,7 +76,7 @@ def take(seconds: float = 30.0) -> dict:
     after = _usage(procs.pids())
     memory, disk = system.memory(), system.disk()
     return {
-        "at": round(time.time()), "window_s": round(elapsed, 1),
+        "at": round(time.time()), "window_s": round(elapsed, 1), "os": procs.OS_NAME,
         "cpu": system.cpu_share(ticks, system.cpu_ticks()),
         "memory": vars(memory), "disk": vars(disk), "processes": len(after) or len(known),
         "spawns": {
@@ -111,13 +114,24 @@ def load(path: Path | None = None) -> list[dict]:
 
 
 def save(sample: dict, path: Path | None = None) -> Path:
-    """Append a sample. The file is this user's only (command lines are redacted, but still private)."""
+    """Append a sample. The file is this user's only (command lines are redacted, but still private).
+
+    The rows are written to a new file under a name nobody could have guessed, which then takes
+    the history's place. So nothing already sitting in the directory is ever opened for writing: a
+    link left at a known name cannot send the write to another file.
+    """
     path = path or history_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     rows = load(path)[-(KEEP_SAMPLES - 1):] + [sample]
-    temp = path.with_suffix(".tmp")
-    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as handle:
-        handle.writelines(json.dumps(row, separators=(",", ":")) + "\n" for row in rows)
-    os.replace(temp, path)
+    fd, temp = tempfile.mkstemp(dir=path.parent, prefix=f"{path.stem}.", suffix=".tmp")  # new, 0600, never through a link
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.writelines(json.dumps(row, separators=(",", ":")) + "\n" for row in rows)
+        os.replace(temp, path)  # replaces a link at `path` itself, not what it points to
+    except BaseException:
+        try:
+            os.unlink(temp)
+        except OSError:
+            pass
+        raise
     return path
